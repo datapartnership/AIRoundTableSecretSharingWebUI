@@ -56,6 +56,24 @@ const statusTag = (x) => x.cancelledAt ? <Tag kind="blocked">Cancelled</Tag>
   : x.quorumComplete === false ? <Tag kind="waiting">Quorum Check</Tag>
   : <Tag kind="open">Open</Tag>
 
+const isOpenEpoch = (e) => !e.isClosed && !e.cancelledAt
+
+// Confirms on the page: embedded browsers silently block window.confirm
+function CancelConfirm({ text, reason, onReason, busy, onConfirm, onBack }) {
+  return (
+    <div className="cancel-confirm">
+      <p className="err">{text} Partners will see that it was cancelled.</p>
+      <label className="field field-wide">Reason shown to partners (optional)
+        <textarea rows={2} maxLength={500} value={reason} onChange={(ev) => onReason(ev.target.value)} />
+      </label>
+      <div className="actions">
+        <button className="btn btn-primary" onClick={onConfirm} disabled={busy}>{busy ? 'Working' : 'Confirm cancel'}</button>
+        <button className="btn btn-secondary" onClick={onBack} disabled={busy}>Back</button>
+      </div>
+    </div>
+  )
+}
+
 export default function AdminPanel() {
   const { instance, accounts } = useMsal()
   const account = accounts[0]
@@ -96,6 +114,13 @@ export default function AdminPanel() {
   const [cancelReason, setCancelReason] = useState('')
   const [actionBusy, setActionBusy] = useState(false)
   const [actionMsg, setActionMsg] = useState(null)
+
+  // ── Cancel a period or epoch from Step 1, Step 2 or History ─────────────────
+  // `at` is where the confirmation shows; its prefix up to the first '-' is the section that shows the result
+  const [cancelTarget, setCancelTarget] = useState(null) // { kind: 'period' | 'epoch', id, at }
+  const [targetReason, setTargetReason] = useState('')
+  const [targetBusy, setTargetBusy] = useState(false)
+  const [cancelMsg, setCancelMsg] = useState(null)       // { section, kind, text }
 
   const loadRegistered = useCallback(async () => {
     setRegLoading(true)
@@ -184,16 +209,6 @@ export default function AdminPanel() {
     }
   }
 
-  const handleCancelPeriod = async (p) => {
-    if (!window.confirm(`Cancel Quorum Check period ${p.periodId}? No new epochs can be created in it.`)) return
-    try {
-      await api.adminCancelQuorumPeriod(p.periodId, null, await token())
-      await loadPeriods()
-    } catch (e) {
-      setPeriodMsg({ kind: 'error', text: e.message })
-    }
-  }
-
   // Only one Quorum Check can be unfinished at a time; follow it until partners finish answering
   const activePeriod = periods.find((p) => !p.cancelledAt && !p.quorumComplete) ?? null
   useEffect(() => {
@@ -209,6 +224,54 @@ export default function AdminPanel() {
     .sort((a, b) => b.periodId - a.periodId)
 
   const refreshAll = () => Promise.all([loadPeriods(), loadEpochs()])
+
+  const openEpochIdsOf = (periodId) => epochs.filter((e) => e.quorumPeriodId === periodId && isOpenEpoch(e)).map((e) => e.epochId)
+
+  const askCancel = (kind, id, at) => {
+    setCancelTarget({ kind, id, at })
+    setTargetReason('')
+    setCancelMsg(null)
+  }
+
+  const handleConfirmCancel = async () => {
+    if (!cancelTarget) return
+    const { kind, id, at } = cancelTarget
+    const section = at.split('-')[0]
+    setTargetBusy(true)
+    setCancelMsg(null)
+    try {
+      const reason = targetReason.trim() || null
+      let text
+      if (kind === 'period') {
+        const openIds = openEpochIdsOf(id)
+        await api.adminCancelQuorumPeriod(id, reason, await token())
+        text = `Quorum Check period ${id} was cancelled${openIds.length ? `, along with open epoch ${openIds.join(', ')}` : ''}.`
+      } else {
+        await api.adminCancelEpoch(id, reason, await token())
+        text = `Epoch ${id} was cancelled.`
+      }
+      setCancelTarget(null)
+      setTargetReason('')
+      await refreshAll()
+      if (selectedEpochId) await loadEpochDetail(selectedEpochId)
+      setCancelMsg({ section, kind: 'ok', text })
+    } catch (e) {
+      setCancelMsg({ section, kind: 'error', text: e.message })
+    } finally {
+      setTargetBusy(false)
+    }
+  }
+
+  const confirmFor = (at) => {
+    if (cancelTarget?.at !== at) return null
+    const { kind, id } = cancelTarget
+    const openIds = kind === 'period' ? openEpochIdsOf(id) : []
+    const text = kind === 'period'
+      ? `Cancel Quorum Check period ${id}? No new epochs can be created in it.${openIds.length ? ` Its open epoch ${openIds.join(', ')} is cancelled too.` : ''}`
+      : `Cancel epoch ${id}? Partners can no longer exchange keys or submit for it.`
+    return <CancelConfirm text={text} reason={targetReason} onReason={setTargetReason} busy={targetBusy}
+      onConfirm={handleConfirmCancel} onBack={() => setCancelTarget(null)} />
+  }
 
   const handleCreateEpoch = async (p) => {
     setEpochBusy(true)
@@ -277,6 +340,7 @@ export default function AdminPanel() {
   const msg = (m) => m && (m.kind === 'ok'
     ? <p className="ok" role="status">{m.text}</p>
     : <Alert kind="error" title="That did not work" lines={[`Server message: ${m.text}`]} />)
+  const cancelMsgFor = (section) => cancelMsg?.section === section && msg(cancelMsg)
 
   return (
     <Page>
@@ -291,6 +355,7 @@ export default function AdminPanel() {
           <h2>Step 1 · Quorum Check period</h2>
           <p className="muted">A period covers {PERIOD_MONTHS} months of one usage type. Its partners answer the Quorum Check once, and every epoch in it has the same partners. Only one Quorum Check can be answering at a time.</p>
           {msg(periodMsg)}
+          {cancelMsgFor('step1')}
           {activePeriod ? (
             <>
               <div className="title-row" style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -299,7 +364,9 @@ export default function AdminPanel() {
               </div>
               <p>Partners: {activePeriod.producerIds.map(nameOf).join(', ')}.</p>
               <p className="why">Partners are answering the Quorum Check. A new period can be opened once this one is complete or cancelled.</p>
-              <div className="actions"><button className="btn btn-secondary" onClick={() => handleCancelPeriod(activePeriod)}>Cancel period</button></div>
+              {cancelTarget?.at === 'step1-active'
+                ? confirmFor('step1-active')
+                : <div className="actions"><button className="btn btn-secondary" onClick={() => askCancel('period', activePeriod.periodId, 'step1-active')}>Cancel period</button></div>}
             </>
           ) : (
             <>
@@ -346,6 +413,7 @@ export default function AdminPanel() {
           <h2>Step 2 · Quarterly epochs</h2>
           <p className="muted">Each period has {PERIOD_MONTHS / QUARTER_MONTHS} quarterly epochs, created in order. The next one can be created when the Quorum Check is complete and no other epoch is open. An epoch closes by itself when every partner has submitted.</p>
           {msg(epochMsg)}
+          {cancelMsgFor('step2')}
           {workingPeriods.length === 0 && <p className="muted">No period has epochs left to create. Open a Quorum Check period in step 1.</p>}
           {workingPeriods.map((p) => {
             const own = epochsOf(p)
@@ -353,6 +421,7 @@ export default function AdminPanel() {
               const inSlot = own.filter((e) => slotOf(p, e) === i)
               return { i, epoch: inSlot.find((e) => !e.cancelledAt) ?? inSlot[0] ?? null }
             })
+            const at = `step2-p${p.periodId}`
             return (
               <div key={p.periodId} className="sec">
                 <div className="title-row" style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -361,7 +430,7 @@ export default function AdminPanel() {
                 </div>
                 <div className="atable-wrap">
                   <table className="atable">
-                    <thead><tr><th>Quarter</th><th>Months</th><th>Epoch</th><th>Status</th></tr></thead>
+                    <thead><tr><th>Quarter</th><th>Months</th><th>Epoch</th><th>Status</th><th><span className="sr-only">Action</span></th></tr></thead>
                     <tbody>
                       {quarters.map(({ i, epoch }) => (
                         <tr key={i} className={epoch ? `clickable${selectedEpochId === epoch.epochId ? ' selected' : ''}` : undefined}
@@ -370,14 +439,18 @@ export default function AdminPanel() {
                           <td>{monthRange(epoch?.startDate ?? slotStart(p, i), epoch ? monthCount(epoch) : QUARTER_MONTHS)}</td>
                           <td className="num">{epoch?.epochId ?? '—'}</td>
                           <td>{epoch ? statusTag(epoch) : i === p.nextSlot ? <Tag kind="pending">Next</Tag> : <Tag kind="pending">Not created</Tag>}</td>
+                          <td>{epoch && isOpenEpoch(epoch) && (
+                            <button className="link" aria-label={`Cancel epoch ${epoch.epochId}`}
+                              onClick={(ev) => { ev.stopPropagation(); askCancel('epoch', epoch.epochId, at) }}>Cancel</button>
+                          )}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-                {p.nextSlot != null && (
+                {cancelTarget?.at === at ? confirmFor(at) : (
                   <div className="actions">
-                    {confirmPeriodId !== p.periodId
+                    {p.nextSlot != null && (confirmPeriodId !== p.periodId
                       ? <button className="btn btn-primary" onClick={() => setConfirmPeriodId(p.periodId)} disabled={!p.canCreateEpoch}>
                           Create Q{p.nextSlot + 1} epoch ({monthRange(p.nextSlotStart, QUARTER_MONTHS)})
                         </button>
@@ -385,7 +458,10 @@ export default function AdminPanel() {
                           <span className="err">Create the Q{p.nextSlot + 1} epoch with the period's {p.producerCount} partners? They start a fresh key exchange.</span>
                           <button className="btn btn-primary" onClick={() => handleCreateEpoch(p)} disabled={epochBusy}>{epochBusy ? 'Creating' : 'Confirm'}</button>
                           <button className="btn btn-secondary" onClick={() => setConfirmPeriodId(null)}>Cancel</button>
-                        </>}
+                        </>)}
+                    {confirmPeriodId !== p.periodId && (
+                      <button className="btn btn-secondary" onClick={() => askCancel('period', p.periodId, at)}>Cancel period</button>
+                    )}
                   </div>
                 )}
                 {!p.canCreateEpoch && blockedText(p) && <p className="why">{blockedText(p)}</p>}
@@ -479,6 +555,7 @@ export default function AdminPanel() {
         <section className="sec">
           <h2>History</h2>
           {epochsError && <Alert kind="error" title="Epochs could not be loaded" lines={[`Server message: ${epochsError}`]} />}
+          {cancelMsgFor('history')}}
           <Disclosure id="history" label="Show all periods and epochs">
             <h3>Quorum Check periods</h3>
             {periods.length === 0 ? <p className="muted">No periods yet.</p> : (
@@ -493,18 +570,19 @@ export default function AdminPanel() {
                         <td>{monthYear(p.startDate)} to {monthYear(p.startDate, PERIOD_MONTHS - 1)}</td>
                         <td>{p.producerIds.map(nameOf).join(', ')}</td>
                         <td>{p.cancelledAt ? <Tag kind="blocked">Cancelled</Tag> : p.quorumComplete ? <Tag kind="valid">Complete</Tag> : <Tag kind="waiting">Answering</Tag>}</td>
-                        <td>{!p.cancelledAt && <button className="link" onClick={() => handleCancelPeriod(p)}>Cancel</button>}</td>
+                        <td>{!p.cancelledAt && <button className="link" aria-label={`Cancel period ${p.periodId}`} onClick={() => askCancel('period', p.periodId, 'history-periods')}>Cancel</button>}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
             )}
+            {confirmFor('history-periods')}
             <h3>Epochs</h3>
             {epochs.length === 0 && !epochsLoading ? <p className="muted">No epochs yet.</p> : (
               <div className="atable-wrap">
                 <table className="atable">
-                  <thead><tr><th>Epoch</th><th>Usage type</th><th>Months</th><th>Period</th><th>Partners</th><th>Status</th></tr></thead>
+                  <thead><tr><th>Epoch</th><th>Usage type</th><th>Months</th><th>Period</th><th>Partners</th><th>Status</th><th><span className="sr-only">Action</span></th></tr></thead>
                   <tbody>
                     {epochs.map((e) => (
                       <tr key={e.epochId} className={`clickable${selectedEpochId === e.epochId ? ' selected' : ''}`} onClick={() => setSelectedEpochId(e.epochId)}>
@@ -514,12 +592,17 @@ export default function AdminPanel() {
                         <td>{e.quorumPeriodId ?? '—'}</td>
                         <td>{e.producerCount}</td>
                         <td>{statusTag(e)}</td>
+                        <td>{isOpenEpoch(e) && (
+                          <button className="link" aria-label={`Cancel epoch ${e.epochId}`}
+                            onClick={(ev) => { ev.stopPropagation(); askCancel('epoch', e.epochId, 'history-epochs') }}>Cancel</button>
+                        )}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
             )}
+            {confirmFor('history-epochs')}
           </Disclosure>
         </section>
 
