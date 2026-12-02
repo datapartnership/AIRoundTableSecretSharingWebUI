@@ -555,7 +555,7 @@ export default function AdminPanel() {
         <section className="sec">
           <h2>History</h2>
           {epochsError && <Alert kind="error" title="Epochs could not be loaded" lines={[`Server message: ${epochsError}`]} />}
-          {cancelMsgFor('history')}}
+          {cancelMsgFor('history')}
           <Disclosure id="history" label="Show all periods and epochs">
             <h3>Quorum Check periods</h3>
             {periods.length === 0 ? <p className="muted">No periods yet.</p> : (
